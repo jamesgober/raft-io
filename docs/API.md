@@ -328,10 +328,13 @@ the caller decides how often to tick.
 | <a id="with_max_batch"></a>`with_max_batch` | `fn with_max_batch(self, max_batch: usize) -> Self` | Maximum entries carried by one `AppendEntries`. Bounds message size and per-RPC work so a far-behind follower is caught up in steady chunks. Normalised to `>= 1`. Default `64`. |
 | <a id="with_snapshot_threshold"></a>`with_snapshot_threshold` | `fn with_snapshot_threshold(self, threshold: usize) -> Self` | How many applied entries may accumulate beyond the last snapshot before the node emits an [`Action::Snapshot`](#action) hint. `0` (the default) disables snapshotting. |
 | <a id="with_seed"></a>`with_seed` | `fn with_seed(self, seed: u64) -> Self` | Seed for the deterministic election-timeout RNG. Give peers distinct seeds (the default is the node id). |
+| <a id="with_commit_broadcast"></a>`with_commit_broadcast` | `fn with_commit_broadcast(self, on: bool) -> Self` | When the commit index advances, the leader sends each streaming follower that holds newly committed entries an empty `AppendEntries` at its match point, so followers commit without waiting for the next append or heartbeat. Off by default. Since 1.3. |
+| <a id="with_reorder_window"></a>`with_reorder_window` | `fn with_reorder_window(self, ticks: u32) -> Self` | A streaming follower holds an `AppendEntries` that arrives ahead of a gap in its log for up to `ticks` ticks (64 appends at most) and applies it once the gap fills, instead of refusing it and sending the leader back to probing. For transports that reorder. `0` (the default) refuses at once. Since 1.3. |
 
 **Accessors:** `id() -> NodeId`, `peers() -> &[NodeId]`,
 `election_timeout() -> (u32, u32)`, `heartbeat_interval() -> u32`,
-`max_batch() -> usize`, `snapshot_threshold() -> usize`, `seed() -> u64`.
+`max_batch() -> usize`, `snapshot_threshold() -> usize`, `seed() -> u64`,
+`commit_broadcast() -> bool`, `reorder_window() -> u32`.
 
 ```rust
 use raft_io::RaftConfig;
@@ -391,6 +394,10 @@ to name it.
 | `members` | `&[NodeId]` | The current voting membership of the cluster. |
 | `learners` | `&[NodeId]` | The current non-voting [learners](#learners) (empty when none). |
 | `log` | `&L` | Shared reference to the underlying log. |
+| `progress` | `impl Iterator<Item = PeerProgress>` | The leader's view of each follower: `id`, `match_index` (highest index known to match) and `next_index` (next index to send). Empty unless this node leads. Since 1.3. |
+
+`RaftNode<L>` implements `Debug` when `L` does (since 1.3). It prints the
+node's id, role, term, leader, commit and applied indexes, membership and log.
 
 #### `step`
 

@@ -11,6 +11,49 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.3.0] - 2026-12-12
+
+Four additions that came out of running raft-io across nine cloud regions on
+a simulated network that delays and reorders messages. All are opt-in or
+read-only: with the defaults a node behaves exactly as in 1.2, and 1.3 and 1.2
+nodes run together.
+
+Measured with 2,000 writes of 1 KiB from random regions to a leader in East
+US, nine Azure regions, delivery time divided by the fiber floor:
+
+| | p50 | p99 | max | bytes per write |
+|---|---:|---:|---:|---:|
+| 1.2 | 5.45x | 72.93x | 115.30x | 28,578 |
+| 1.3, both options on | 5.09x | 65.82x | 72.14x | 13,670 |
+
+### Added
+
+- **`RaftConfig::with_commit_broadcast`.** A follower used to learn the commit
+  index only from the leader's next append or heartbeat. With this on, the
+  leader sends the new commit index as soon as it moves, as an empty
+  `AppendEntries` at each follower's match point. An empty append never
+  changes a follower's log. Most of the p99 drop above is this: followers
+  no longer wait up to a heartbeat to apply.
+- **`RaftConfig::with_reorder_window`.** The leader pipelines appends to a
+  follower that is keeping up. When two of them crossed on the network, the
+  follower refused the later one, and the leader went back to probing and
+  sent everything from the gap again. With a window, the follower holds an
+  append that arrives ahead of a gap for up to that many ticks and applies it
+  when the gap fills. In the run above it halved the bytes sent per write:
+  each entry now crosses the network about once instead of three times.
+- **`RaftNode::progress`**, with the new `PeerProgress`: the leader's view of
+  each follower's match and next index.
+- **`Debug` for `RaftNode`**, when its log implements `Debug`.
+
+### Tests
+
+- The seeded whole-cluster simulation runs a second time with the commit
+  broadcast and a reorder window on, against every safety property it
+  checks. 2,000 seeds each, clean.
+- New tests for each addition in `tests/pipelining.rs`.
+
+---
+
 ## [1.2.0] - 2026-11-12
 
 Safety fixes from the 2026-11 independent review. Upgrade every node.

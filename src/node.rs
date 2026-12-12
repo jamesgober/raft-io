@@ -26,6 +26,8 @@
 //! [`AppendEntries`]: crate::AppendEntries
 //! [`RaftLog`]: crate::RaftLog
 
+use core::fmt;
+
 use crate::config::RaftConfig;
 use crate::error::{Error, Result};
 use crate::log::{MemoryLog, RaftLog};
@@ -264,6 +266,23 @@ enum ProgressState {
     Snapshot,
 }
 
+/// Most appends a follower holds for a gap before them
+/// ([`RaftConfig::with_reorder_window`]).
+const MAX_HELD: usize = 64;
+
+/// The leader's view of one follower's replication, from
+/// [`RaftNode::progress`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PeerProgress {
+    /// The follower.
+    pub id: NodeId,
+    /// The highest index known to match the leader's log on this follower.
+    pub match_index: Index,
+    /// The next index the leader will send it.
+    pub next_index: Index,
+}
+
 /// The leader's view of one follower's replication progress.
 #[derive(Clone, Copy, Debug)]
 struct Progress {
@@ -281,6 +300,10 @@ struct Progress {
     /// Ticks since the last `InstallSnapshot` was sent, while in
     /// [`ProgressState::Snapshot`].
     snapshot_elapsed: u32,
+    /// Highest commit index this follower can have learned from what was
+    /// sent to it: `min(leader_commit, last index covered)` of the latest
+    /// `AppendEntries`. Used by the commit broadcast.
+    commit_sent: Index,
 }
 
 /// A node in a Raft cluster: the deterministic consensus state machine.
@@ -328,6 +351,18 @@ pub struct RaftNode<L: RaftLog = MemoryLog> {
     heartbeat_interval: u32,
     max_batch: usize,
     snapshot_threshold: usize,
+    /// See [`RaftConfig::with_commit_broadcast`].
+    commit_broadcast: bool,
+    /// See [`RaftConfig::with_reorder_window`].
+    reorder_window: u32,
+    /// Appends held for a gap before them, with the ticks each has waited.
+    held: Vec<(u32, AppendEntries)>,
+    /// The term in which the last append this node took succeeded: the
+    /// leader of that term is streaming to it, so an append ahead of a gap
+    /// is likely one that crossed another. A follower that is behind (its
+    /// last append refused, or none yet this term) refuses at once, so the
+    /// leader's probe is not held up.
+    streaming_term: Term,
 
     log: L,
     role: Role,
@@ -400,6 +435,22 @@ impl RaftNode<MemoryLog> {
     }
 }
 
+impl<L: RaftLog + fmt::Debug> fmt::Debug for RaftNode<L> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RaftNode")
+            .field("id", &self.id)
+            .field("role", &self.role)
+            .field("term", &self.current_term)
+            .field("leader", &self.leader_id)
+            .field("commit_index", &self.commit_index)
+            .field("last_applied", &self.last_applied)
+            .field("voters", &self.voters)
+            .field("learners", &self.learners)
+            .field("log", &self.log)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<L: RaftLog> RaftNode<L> {
     /// Creates a node from `config` backed by a caller-supplied `log`.
     ///
@@ -467,6 +518,10 @@ impl<L: RaftLog> RaftNode<L> {
             heartbeat_interval: config.heartbeat_interval,
             max_batch: config.max_batch,
             snapshot_threshold: config.snapshot_threshold,
+            commit_broadcast: config.commit_broadcast,
+            reorder_window: config.reorder_window,
+            held: Vec::new(),
+            streaming_term: 0,
             log,
             role: Role::Follower,
             current_term: hard.term,
@@ -610,6 +665,30 @@ impl<L: RaftLog> RaftNode<L> {
         &self.learners
     }
 
+    /// Returns the leader's view of each follower's replication: how far its
+    /// log is known to match the leader's, and the next index to send it.
+    /// Empty unless this node is the leader.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use raft_io::{Event, RaftConfig, RaftNode};
+    ///
+    /// let mut node = RaftNode::new(RaftConfig::single(1));
+    /// while !node.is_leader() {
+    ///     let _ = node.step(Event::Tick).unwrap();
+    /// }
+    /// // A single node has no followers.
+    /// assert_eq!(node.progress().count(), 0);
+    /// ```
+    pub fn progress(&self) -> impl Iterator<Item = PeerProgress> + '_ {
+        self.progress.iter().map(|p| PeerProgress {
+            id: p.id,
+            match_index: p.match_index,
+            next_index: p.next_index,
+        })
+    }
+
     // ---- configuration ---------------------------------------------------
 
     /// The number of votes (or replicas) that form a majority of the current
@@ -703,6 +782,7 @@ impl<L: RaftLog> RaftNode<L> {
                         state: ProgressState::Probe,
                         acked_read_seq: 0,
                         snapshot_elapsed: 0,
+                        commit_sent: 0,
                     })
             })
             .collect();
@@ -764,6 +844,12 @@ impl<L: RaftLog> RaftNode<L> {
         let mut actions = Vec::new();
         match self.role {
             Role::Follower | Role::Candidate => {
+                if !self.held.is_empty() {
+                    for h in &mut self.held {
+                        h.0 = h.0.saturating_add(1);
+                    }
+                    self.release_held(true, &mut actions)?;
+                }
                 self.election_elapsed += 1;
                 // Only a voting member campaigns; a node not in the configuration
                 // (for example, removed, or not yet caught up) follows quietly. A
@@ -893,6 +979,7 @@ impl<L: RaftLog> RaftNode<L> {
 
     fn become_leader(&mut self, actions: &mut Vec<Action>) -> Result<()> {
         self.role = Role::Leader;
+        self.held.clear();
         self.leader_id = Some(self.id);
         self.heartbeat_elapsed = 0;
         self.transfer_target = None;
@@ -996,6 +1083,10 @@ impl<L: RaftLog> RaftNode<L> {
             }),
         });
 
+        let covered = self.commit_index.min(prev_log_index + count);
+        if covered > self.progress[i].commit_sent {
+            self.progress[i].commit_sent = covered;
+        }
         if count > 0 && state == ProgressState::Replicate {
             self.progress[i].next_index = next + count;
         }
@@ -1068,6 +1159,40 @@ impl<L: RaftLog> RaftNode<L> {
     /// commits. Terms never decrease down the log, so if the quorum index holds
     /// an older term, no lower index holds a current one either. A single-node
     /// cluster commits its own current-term tail immediately (quorum of one).
+    /// Sends each streaming follower that holds newly committed entries an
+    /// empty `AppendEntries` at its match point, carrying the commit index
+    /// ([`RaftConfig::with_commit_broadcast`]). A follower whose log matches
+    /// at `prev_log_index` never truncates on an empty append, and commits at
+    /// most to `prev_log_index`.
+    fn broadcast_commit(&mut self, actions: &mut Vec<Action>) {
+        let base = self.log.snapshot_index();
+        for i in 0..self.progress.len() {
+            let p = self.progress[i];
+            if p.state != ProgressState::Replicate {
+                continue;
+            }
+            let upto = p.match_index.min(self.commit_index);
+            if upto <= p.commit_sent || upto < base {
+                continue;
+            }
+            let Some(prev_log_term) = self.log.term_at(upto) else {
+                continue;
+            };
+            self.progress[i].commit_sent = upto;
+            actions.push(Action::Send {
+                to: p.id,
+                message: Message::AppendEntries(AppendEntries {
+                    term: self.current_term,
+                    leader: self.id,
+                    prev_log_index: upto,
+                    prev_log_term,
+                    entries: Vec::new(),
+                    leader_commit: self.commit_index,
+                }),
+            });
+        }
+    }
+
     fn advance_commit(&mut self, actions: &mut Vec<Action>) {
         let last = self.log.last_index();
         let quorum = self.quorum();
@@ -1097,6 +1222,9 @@ impl<L: RaftLog> RaftNode<L> {
         if new_commit > self.commit_index {
             self.commit_index = new_commit;
             self.drain_applies(actions);
+            if self.commit_broadcast && self.role == Role::Leader {
+                self.broadcast_commit(actions);
+            }
             // Committing an entry of our own term proves the commit index now
             // reflects everything truly committed, so linearizable reads become
             // safe and any that arrived early can be activated.
@@ -1266,7 +1394,12 @@ impl<L: RaftLog> RaftNode<L> {
         match message {
             Message::RequestVote(rv) => self.handle_request_vote(rv, &mut actions)?,
             Message::RequestVoteReply(reply) => self.handle_vote_reply(reply, &mut actions)?,
-            Message::AppendEntries(ae) => self.handle_append_entries(ae, &mut actions)?,
+            Message::AppendEntries(ae) => {
+                self.handle_append_entries(ae, true, &mut actions)?;
+                if !self.held.is_empty() {
+                    self.release_held(false, &mut actions)?;
+                }
+            }
             Message::AppendEntriesReply(reply) => self.handle_append_reply(reply, &mut actions),
             Message::InstallSnapshot(rpc) => self.handle_install_snapshot(rpc, &mut actions)?,
             Message::InstallSnapshotReply(reply) => {
@@ -1285,6 +1418,8 @@ impl<L: RaftLog> RaftNode<L> {
         let hard_state_changed = term > self.current_term;
         self.role = Role::Follower;
         if term > self.current_term {
+            // Appends held from the old term are stale.
+            self.held.clear();
             self.current_term = term;
             self.voted_for = None;
         }
@@ -1553,9 +1688,34 @@ impl<L: RaftLog> RaftNode<L> {
         }
     }
 
+    /// Steps held appends whose gap has filled, lowest first, and with
+    /// `expire` those held for the whole reorder window. Appends from an
+    /// earlier term are dropped.
+    fn release_held(&mut self, expire: bool, actions: &mut Vec<Action>) -> Result<()> {
+        let term = self.current_term;
+        self.held.retain(|(_, ae)| ae.term == term);
+        loop {
+            let last = self.log.last_index();
+            let window = self.reorder_window;
+            let pick = self
+                .held
+                .iter()
+                .enumerate()
+                .filter(|(_, (age, ae))| ae.prev_log_index <= last || (expire && *age >= window))
+                .min_by_key(|(_, (_, ae))| ae.prev_log_index)
+                .map(|(i, _)| i);
+            let Some(i) = pick else {
+                return Ok(());
+            };
+            let (_, ae) = self.held.swap_remove(i);
+            self.handle_append_entries(ae, false, actions)?;
+        }
+    }
+
     fn handle_append_entries(
         &mut self,
         ae: AppendEntries,
+        may_hold: bool,
         actions: &mut Vec<Action>,
     ) -> Result<()> {
         let mut reply = AppendEntriesReply {
@@ -1614,11 +1774,25 @@ impl<L: RaftLog> RaftNode<L> {
             return Ok(());
         }
 
+        // An append whose first entry lies past the end of our log, with the
+        // reorder window on: an earlier one is still on its way. Hold it.
+        if may_hold
+            && self.reorder_window > 0
+            && self.streaming_term == self.current_term
+            && !ae.entries.is_empty()
+            && ae.prev_log_index > self.log.last_index()
+            && self.held.len() < MAX_HELD
+        {
+            self.held.push((0, ae));
+            return Ok(());
+        }
+
         // Log-consistency check at prev_log_index. `term_at` answers `Some(0)` at
         // the index-0 sentinel and `Some(base_term)` at the snapshot boundary, so
         // both the head-of-log and post-compaction cases fall out naturally.
         let prev_ok = self.log.term_at(ae.prev_log_index) == Some(ae.prev_log_term);
         if !prev_ok {
+            self.streaming_term = 0;
             // Supply a conflict hint so the leader can skip back a whole term.
             let last = self.log.last_index();
             if ae.prev_log_index > last {
@@ -1661,6 +1835,7 @@ impl<L: RaftLog> RaftNode<L> {
 
         reply.success = true;
         reply.match_index = match_index;
+        self.streaming_term = self.current_term;
         actions.push(Action::Send {
             to: ae.leader,
             message: Message::AppendEntriesReply(reply),
@@ -1759,6 +1934,11 @@ impl<L: RaftLog> RaftNode<L> {
             // The step-down above may have cleared progress; guard the index.
             if self.role == Role::Leader && self.progress[i].next_index <= self.log.last_index() {
                 self.send_append(i, actions);
+            }
+            // A follower that acknowledges entries already committed (it
+            // was not among the majority) is told the commit index too.
+            if self.commit_broadcast && self.role == Role::Leader {
+                self.broadcast_commit(actions);
             }
         } else {
             // A rejection of an append sent before the snapshot says nothing
