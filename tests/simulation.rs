@@ -138,7 +138,9 @@ struct Sim {
 }
 
 impl Sim {
-    fn new(seed: u64) -> Self {
+    /// `extras` turns on the commit broadcast and a reorder window of 4
+    /// ticks on every node.
+    fn new(seed: u64, extras: bool) -> Self {
         let ids: Vec<NodeId> = (1..=N).collect();
         let mut nodes = BTreeMap::new();
         for &id in &ids {
@@ -147,7 +149,9 @@ impl Sim {
                 .with_heartbeat_interval(3)
                 .with_max_batch(4)
                 .with_snapshot_threshold(16)
-                .with_seed(seed ^ (id * 0x9E37));
+                .with_seed(seed ^ (id * 0x9E37))
+                .with_commit_broadcast(extras)
+                .with_reorder_window(if extras { 4 } else { 0 });
             let _ = nodes.insert(
                 id,
                 Node {
@@ -529,6 +533,15 @@ fn env(name: &str, default: u64) -> u64 {
 
 #[test]
 fn seeded_cluster_simulation_holds_every_safety_property() {
+    simulate(false);
+}
+
+#[test]
+fn simulation_with_commit_broadcast_and_reorder_window_holds_every_safety_property() {
+    simulate(true);
+}
+
+fn simulate(extras: bool) {
     let runs = env("SIM_RUNS", 200);
     let first = env("SIM_SEED", 1);
     let steps = env("SIM_STEPS", 20_000);
@@ -536,7 +549,7 @@ fn seeded_cluster_simulation_holds_every_safety_property() {
     let mut isolated_changes = 0;
     let mut applied = 0;
     for seed in first..first + runs {
-        let mut sim = Sim::new(seed);
+        let mut sim = Sim::new(seed, extras);
         for step in 0..steps {
             sim.op();
             if step % 250 == 0 {

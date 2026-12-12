@@ -59,6 +59,8 @@ pub struct RaftConfig {
     pub(crate) max_batch: usize,
     pub(crate) snapshot_threshold: usize,
     pub(crate) seed: u64,
+    pub(crate) commit_broadcast: bool,
+    pub(crate) reorder_window: u32,
 }
 
 impl RaftConfig {
@@ -90,6 +92,8 @@ impl RaftConfig {
             max_batch: DEFAULT_MAX_BATCH,
             snapshot_threshold: DEFAULT_SNAPSHOT_THRESHOLD,
             seed: id,
+            commit_broadcast: false,
+            reorder_window: 0,
         }
     }
 
@@ -224,6 +228,75 @@ impl RaftConfig {
     pub fn with_seed(mut self, seed: u64) -> Self {
         self.seed = seed;
         self
+    }
+
+    /// Sends followers the new commit index as soon as it advances.
+    ///
+    /// By default a follower learns the commit index from the leader's next
+    /// `AppendEntries`: the next batch of entries, or the next heartbeat. With
+    /// this on, a leader whose commit index advances at once sends every
+    /// streaming follower that holds newly committed entries an empty
+    /// `AppendEntries` at the point its log is known to match. An empty
+    /// append never changes a follower's log, so this only moves the commit
+    /// index sooner, for one small message per follower per advance.
+    ///
+    /// Worth it when heartbeats are long next to the round trip, as across
+    /// regions. Off by default.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use raft_io::RaftConfig;
+    ///
+    /// let cfg = RaftConfig::new(1, [2, 3]).with_commit_broadcast(true);
+    /// assert!(cfg.commit_broadcast());
+    /// ```
+    #[must_use]
+    pub fn with_commit_broadcast(mut self, on: bool) -> Self {
+        self.commit_broadcast = on;
+        self
+    }
+
+    /// Holds an `AppendEntries` that arrives ahead of a gap in the log, for up
+    /// to `ticks` ticks, instead of refusing it.
+    ///
+    /// The leader pipelines appends to a streaming follower. Over a transport
+    /// that can reorder messages, such as datagrams, two appends can cross:
+    /// the later one finds no entry before it and is refused, and the leader
+    /// stops streaming to that follower and sends everything from the gap
+    /// again. With a window, the follower keeps such an append (at most 64)
+    /// and applies it once the entries before it arrive; if they do not
+    /// within the window, it refuses it then and the leader repairs as usual.
+    /// Holding a message is always safe: the network could have delayed it.
+    ///
+    /// `0`, the default, refuses at once, as over an ordered transport.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use raft_io::RaftConfig;
+    ///
+    /// let cfg = RaftConfig::new(1, [2, 3]).with_reorder_window(5);
+    /// assert_eq!(cfg.reorder_window(), 5);
+    /// ```
+    #[must_use]
+    pub fn with_reorder_window(mut self, ticks: u32) -> Self {
+        self.reorder_window = ticks;
+        self
+    }
+
+    /// Returns whether the commit index is sent as soon as it advances.
+    #[inline]
+    #[must_use]
+    pub fn commit_broadcast(&self) -> bool {
+        self.commit_broadcast
+    }
+
+    /// Returns the reorder window in ticks (`0` when off).
+    #[inline]
+    #[must_use]
+    pub fn reorder_window(&self) -> u32 {
+        self.reorder_window
     }
 
     /// Returns this node's id.

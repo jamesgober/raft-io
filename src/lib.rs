@@ -107,7 +107,7 @@ pub use crate::message::{
     AppendEntries, AppendEntriesReply, InstallSnapshot, InstallSnapshotReply, Message, PreVote,
     PreVoteReply, ReadProbe, ReadProbeReply, RequestVote, RequestVoteReply, TimeoutNow,
 };
-pub use crate::node::{Action, Event, RaftNode};
+pub use crate::node::{Action, Event, PeerProgress, RaftNode};
 pub use crate::transport::{MemoryTransport, RaftTransport};
 pub use crate::types::{EntryKind, HardState, Index, LogEntry, NodeId, Role, Snapshot, Term};
 #[cfg(feature = "persistence")]
