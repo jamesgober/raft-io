@@ -255,9 +255,10 @@ raft-dev 2015).
 - A leader MUST NOT begin a new configuration change while a previous `Config`
   entry is still uncommitted (one change in flight at a time).
 - A node determines its current configuration as the latest `Config` entry in its
-  log, or the configuration recorded in its snapshot, or the bootstrap
-  configuration — in that order. On truncation or snapshot install it MUST
-  recompute this.
+  log, or else the configuration recorded in its snapshot, or else the bootstrap
+  configuration: the node and its peers as voters, or, for a node started with
+  `RaftConfig::learner`, its peers as voters and itself as a learner. On
+  truncation or snapshot install it MUST recompute this.
 - A leader removed from the new configuration MUST step down once that
   configuration entry commits.
 - Only voting members run an election timer; a non-voter follows but MUST NOT

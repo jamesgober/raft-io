@@ -318,6 +318,7 @@ the caller decides how often to tick.
 |---|---|---|
 | <a id="new-config"></a>`new` | `fn new(id: NodeId, peers: impl IntoIterator<Item = NodeId>) -> RaftConfig` | Node `id` with the given peers (the node filters itself out of `peers`). Defaults: `10..=20` tick election timeout, `3` tick heartbeat, RNG seed = `id`. |
 | `single` | `fn single(id: NodeId) -> RaftConfig` | A one-node cluster: no peers, quorum of one. |
+| <a id="learner-config"></a>`learner` | `fn learner(id: NodeId, voters: impl IntoIterator<Item = NodeId>) -> RaftConfig` | Node `id` joining a running cluster whose voters are `voters`, as a learner. It never campaigns and counts toward no quorum until a configuration entry promotes it. A configuration in its log or snapshot comes first, so restart it with the same configuration. Since 1.4. See [Learners](#learners). |
 
 **Builder methods** (consume and return `self`, so they chain)
 
@@ -334,7 +335,8 @@ the caller decides how often to tick.
 **Accessors:** `id() -> NodeId`, `peers() -> &[NodeId]`,
 `election_timeout() -> (u32, u32)`, `heartbeat_interval() -> u32`,
 `max_batch() -> usize`, `snapshot_threshold() -> usize`, `seed() -> u64`,
-`commit_broadcast() -> bool`, `reorder_window() -> u32`.
+`commit_broadcast() -> bool`, `reorder_window() -> u32`, `is_learner() -> bool`
+(since 1.4).
 
 ```rust
 use raft_io::RaftConfig;
@@ -616,6 +618,10 @@ commit, election, or read confirmation — until it is promoted. Adding a far-be
 node as a learner therefore never weakens availability while it catches up; once it
 has caught up, promoting it to a voter is safe.
 
+- Start the joining node with [`RaftConfig::learner`](#learner-config)
+  (since 1.4). A node made with `RaftConfig::new` counts itself as a voter
+  until the leader reaches it, so it runs an election timer and asks for
+  votes in the meantime. It cannot win, but it disrupts the cluster.
 - Add one with [`Event::AddLearner`](#event); promote it with
   [`Event::PromoteLearner`](#event); remove it (like any member) with
   [`Event::RemoveServer`](#event).

@@ -11,6 +11,42 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.4.0] - 2026-12-14
+
+A node can join a running cluster as a learner from its first tick. Nothing
+changes for nodes made as before, and 1.4 and 1.3 nodes run together.
+
+### Added
+
+- **`RaftConfig::learner(id, voters)`.** A node made with `RaftConfig::new`
+  counts itself as a voter until its log says otherwise. A node joining a
+  running cluster that way ran an election timer and asked for votes before
+  the leader reached it. It could not win, since every member's log was ahead
+  of its empty one, but it moved terms and disrupted the cluster. The usual
+  workarounds were a very long election timeout or a hand-made snapshot that
+  named it a learner. A node made with `learner` starts with `voters` as the
+  voting set and itself as a learner: it never campaigns and counts toward no
+  quorum until a configuration entry promotes it. As before, a configuration
+  in the node's log or snapshot comes first, so the same configuration is
+  right for every restart: a learner that crashes before its promotion comes
+  back a learner, and one that was promoted comes back a voter.
+- **`RaftConfig::is_learner`.**
+
+### Tests
+
+- `tests/joining.rs`: a joining learner that hears nothing from the leader for
+  500 election timeouts never asks for votes and never moves the term; one
+  made with `new` does. A learner caught up under load and promoted then
+  counts toward the quorum: with the old leader gone, three of four commit
+  with it. A learner that crashes before the leader reached it, half caught
+  up, or after its promotion comes back as its log says. A property test runs
+  random joins, additions, promotions, drops and crashes (256 cases), checking
+  at every step that the joiner asks for votes only as a voter and that no two
+  nodes apply different commands at one index.
+- Fuzz target `joining`: the same checks under fuzzer-chosen schedules.
+
+---
+
 ## [1.3.0] - 2026-12-12
 
 Four additions that came out of running raft-io across nine cloud regions on

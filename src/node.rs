@@ -479,11 +479,19 @@ impl<L: RaftLog> RaftNode<L> {
 
         // Bootstrap configuration: the snapshot's recorded membership if it has
         // one (voters and learners are packed into its `config`), otherwise this
-        // node plus its configured peers, with no learners.
-        let bootstrap = sorted_members(config.peers.iter().copied().chain([config.id]));
+        // node plus its configured peers, with no learners; or, for a node
+        // joining as a learner, its peers as voters and itself as the learner.
+        let bootstrap = if config.learner {
+            (sorted_members(config.peers.iter().copied()), vec![config.id])
+        } else {
+            (
+                sorted_members(config.peers.iter().copied().chain([config.id])),
+                Vec::new(),
+            )
+        };
         let (base_config, base_learners) = match log.snapshot() {
             Some(s) if !s.config.is_empty() => crate::types::decode_config_vec(&s.config),
-            _ => (bootstrap, Vec::new()),
+            _ => bootstrap,
         };
         // The effective configuration is the latest config entry in the live log,
         // or the base configuration if there is none.

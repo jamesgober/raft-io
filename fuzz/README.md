@@ -32,4 +32,11 @@ Add a time bound with `-- -max_total_time=60`, or replay a crash with
   never panics, and that anything which decodes re-encodes to identical bytes
   (the wire format is canonical).
 
+- **`joining`**: a three-node cluster and a fourth node made with
+  `RaftConfig::learner`, under fuzzer-chosen deliveries, drops, ticks,
+  proposals, additions, promotions, removals, crashes and restarts. Asserts
+  that the joiner never asks for votes while it is not a voter, and that no
+  two nodes apply different commands at one index. Run it with
+  `cargo +nightly fuzz run joining`.
+
 [`cargo-fuzz`]: https://github.com/rust-fuzz/cargo-fuzz

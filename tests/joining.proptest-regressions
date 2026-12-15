@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 788148a101cbd5672bef9006f7e9d7ddc52991f8be168e447b2a6dac6901f653 # shrinks to ops = [CrashVoter(2), CrashVoter(0), Tick, Tick, Tick, Tick, Tick, CrashVoter(1), Tick, Tick, Tick, Tick, Tick, Tick, Tick, Tick, Tick, CrashVoter(0), Tick, Tick, Tick, Deliver(0), Deliver(3576793782109866306), CrashVoter(0), Tick, Deliver(0), Deliver(0), Tick, Deliver(15094160454555128347), Deliver(5476036334451674703), Propose, CrashVoter(1), Tick, Tick, Tick, Deliver(9403850331800256579), CrashVoter(0), Deliver(18306409692927170671), CrashVoter(0), Tick, Tick, Propose, Propose, AddLearner, Deliver(2350507241688575192), Tick, Deliver(4824032725450990757), CrashVoter(0), CrashVoter(0), Tick, Join, Deliver(6804271560518389565), Drop(4483656376907959578), Deliver(897209217583387625), Tick, Deliver(9245653972654737975), Tick, Deliver(2048106062118120486), Deliver(434588816502437664), Drop(15909644508089887992), Deliver(5348417052566799589)]
