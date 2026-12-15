@@ -482,7 +482,10 @@ impl<L: RaftLog> RaftNode<L> {
         // node plus its configured peers, with no learners; or, for a node
         // joining as a learner, its peers as voters and itself as the learner.
         let bootstrap = if config.learner {
-            (sorted_members(config.peers.iter().copied()), vec![config.id])
+            (
+                sorted_members(config.peers.iter().copied()),
+                vec![config.id],
+            )
         } else {
             (
                 sorted_members(config.peers.iter().copied().chain([config.id])),

@@ -214,9 +214,11 @@ fn a_joiner_made_as_a_voter_campaigns() {
     );
     let mut asked = false;
     for _ in 0..10 {
-        asked |= node.step(Event::Tick).unwrap().iter().any(
-            |a| matches!(a, Action::Send { message, .. } if is_vote_request(message)),
-        );
+        asked |= node
+            .step(Event::Tick)
+            .unwrap()
+            .iter()
+            .any(|a| matches!(a, Action::Send { message, .. } if is_vote_request(message)));
     }
     assert!(asked);
 }
@@ -254,7 +256,10 @@ fn a_learner_is_caught_up_then_promoted() {
     let before = c.highest_applied();
     c.propose(5);
     c.settle(10);
-    assert!(c.highest_applied() > before, "no commit with the promoted node");
+    assert!(
+        c.highest_applied() > before,
+        "no commit with the promoted node"
+    );
     assert_eq!(c.applied_through(JOINER), c.highest_applied());
 }
 
