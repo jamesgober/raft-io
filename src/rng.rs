@@ -28,6 +28,20 @@ impl Rng {
         Self { state: seed }
     }
 
+    /// Creates node `id`'s generator from `seed`.
+    ///
+    /// The id is hashed into the state, so nodes given one seed draw
+    /// different streams. Without that, equal seeds gave peers equal election
+    /// timeouts, and seeds that differ by the SplitMix64 step (a natural way to
+    /// spread one seed over nodes) gave streams one draw apart. Either can
+    /// split the vote term after term when nodes tick together.
+    #[inline]
+    pub(crate) fn for_node(seed: u64, id: u64) -> Self {
+        let tag = Rng::new(id).next_u64();
+        let state = Rng::new(seed ^ tag).next_u64();
+        Self { state }
+    }
+
     /// Returns the next 64-bit value and advances the state.
     #[inline]
     pub(crate) fn next_u64(&mut self) -> u64 {
@@ -72,6 +86,46 @@ mod tests {
         let mut a = Rng::new(1);
         let mut b = Rng::new(2);
         assert_ne!(a.next_u64(), b.next_u64());
+    }
+
+    #[test]
+    fn test_for_node_is_repeatable() {
+        let mut a = Rng::for_node(9, 3);
+        let mut b = Rng::for_node(9, 3);
+        for _ in 0..32 {
+            assert_eq!(a.next_u64(), b.next_u64());
+        }
+    }
+
+    #[test]
+    fn test_for_node_splits_one_seed_across_nodes() {
+        // One seed, or seeds a SplitMix64 step apart, must not give two nodes
+        // equal or shifted streams.
+        const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+        for seed in [0, 1, 0xDEAD_BEEF] {
+            let pick = |id: u64, step: bool| -> Vec<u64> {
+                let s = if step {
+                    seed ^ id.wrapping_mul(GAMMA)
+                } else {
+                    seed
+                };
+                let mut r = Rng::for_node(s, id);
+                (0..64).map(|_| r.next_u64()).collect()
+            };
+            for step in [false, true] {
+                for a in 0..8 {
+                    for b in 0..8 {
+                        if a == b {
+                            continue;
+                        }
+                        let (x, y) = (pick(a, step), pick(b, step));
+                        for shift in 0..4 {
+                            assert_ne!(x[shift..shift + 32], y[..32], "{a} {b} {shift}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

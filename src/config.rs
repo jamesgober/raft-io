@@ -254,9 +254,9 @@ impl RaftConfig {
     /// Sets the seed for the node's election-timeout RNG.
     ///
     /// Determinism is the point of the core, so the jitter source is seeded
-    /// rather than drawn from the OS. Equal seeds reproduce equal timeout
-    /// sequences; give peers distinct seeds (the default is the node id) so they
-    /// do not jitter in lockstep.
+    /// rather than drawn from the OS. The same seed and node id reproduce the
+    /// same timeout sequence. The node id is mixed in, so peers may share a
+    /// seed and still draw different timeouts. The default is the node id.
     ///
     /// # Examples
     ///

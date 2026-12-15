@@ -105,7 +105,8 @@ single id list a snapshot records (§5).
 ### 3.3 Leader election
 
 A follower that reaches a randomised election timeout (chosen per node from a
-seeded generator so the protocol stays deterministic) and is a voting member
+generator seeded with the configured seed and the node id, so the protocol stays
+deterministic and peers that share a seed still draw different timeouts) and is a voting member
 seeks leadership. It does so in two phases: a **pre-vote** probe (§3.3.1) and then,
 if that succeeds, a real election. In the real election it increments
 `current_term`, votes for itself, persists the hard state, and sends `RequestVote`

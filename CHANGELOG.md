@@ -13,8 +13,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [1.4.0] - 2026-12-14
 
-A node can join a running cluster as a learner from its first tick. Nothing
-changes for nodes made as before, and 1.4 and 1.3 nodes run together.
+A node can join a running cluster as a learner from its first tick, and
+peers that share a seed no longer split the vote forever. 1.4 and 1.3 nodes
+run together.
 
 ### Added
 
@@ -32,6 +33,16 @@ changes for nodes made as before, and 1.4 and 1.3 nodes run together.
   back a learner, and one that was promoted comes back a voter.
 - **`RaftConfig::is_learner`.**
 
+### Fixed
+
+- **Peers that shared a seed split the vote forever.** The election-timeout
+  generator used the seed as its state and ignored the node id. Nodes given
+  the same seed drew the same timeouts, so when they ticked together every
+  election split. Seeds that differ by the generator's own step gave streams
+  one draw apart, with the same risk. The node id is now hashed into the
+  state. A given seed and id still repeat exactly, but the timeouts differ
+  from 1.3's for the same seed.
+
 ### Tests
 
 - `tests/joining.rs`: a joining learner that hears nothing from the leader for
@@ -44,6 +55,10 @@ changes for nodes made as before, and 1.4 and 1.3 nodes run together.
   at every step that the joiner asks for votes only as a voter and that no two
   nodes apply different commands at one index.
 - Fuzz target `joining`: the same checks under fuzzer-chosen schedules.
+- `tests/lockstep.rs`: 2, 3 and 5 nodes ticking together elect a leader
+  within 50 election timeouts on one shared seed (0 to 63), on seeds a
+  generator step apart, and on the default seed. Before the fix, two nodes on
+  seed 0 never did.
 
 ---
 

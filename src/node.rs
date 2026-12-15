@@ -514,7 +514,7 @@ impl<L: RaftLog> RaftNode<L> {
             i -= 1;
         }
 
-        let mut rng = Rng::new(config.seed);
+        let mut rng = Rng::for_node(config.seed, config.id);
         let election_timeout =
             rng.gen_range(config.election_timeout_min, config.election_timeout_max);
         Self {
