@@ -105,7 +105,8 @@ single id list a snapshot records (§5).
 ### 3.3 Leader election
 
 A follower that reaches a randomised election timeout (chosen per node from a
-seeded generator so the protocol stays deterministic) and is a voting member
+generator seeded with the configured seed and the node id, so the protocol stays
+deterministic and peers that share a seed still draw different timeouts) and is a voting member
 seeks leadership. It does so in two phases: a **pre-vote** probe (§3.3.1) and then,
 if that succeeds, a real election. In the real election it increments
 `current_term`, votes for itself, persists the hard state, and sends `RequestVote`
@@ -255,9 +256,10 @@ raft-dev 2015).
 - A leader MUST NOT begin a new configuration change while a previous `Config`
   entry is still uncommitted (one change in flight at a time).
 - A node determines its current configuration as the latest `Config` entry in its
-  log, or the configuration recorded in its snapshot, or the bootstrap
-  configuration — in that order. On truncation or snapshot install it MUST
-  recompute this.
+  log, or else the configuration recorded in its snapshot, or else the bootstrap
+  configuration: the node and its peers as voters, or, for a node started with
+  `RaftConfig::learner`, its peers as voters and itself as a learner. On
+  truncation or snapshot install it MUST recompute this.
 - A leader removed from the new configuration MUST step down once that
   configuration entry commits.
 - Only voting members run an election timer; a non-voter follows but MUST NOT

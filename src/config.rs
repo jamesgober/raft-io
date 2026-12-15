@@ -61,6 +61,8 @@ pub struct RaftConfig {
     pub(crate) seed: u64,
     pub(crate) commit_broadcast: bool,
     pub(crate) reorder_window: u32,
+    /// The node starts as a learner of `peers` (see [`RaftConfig::learner`]).
+    pub(crate) learner: bool,
 }
 
 impl RaftConfig {
@@ -94,6 +96,46 @@ impl RaftConfig {
             seed: id,
             commit_broadcast: false,
             reorder_window: 0,
+            learner: false,
+        }
+    }
+
+    /// Creates a configuration for node `id` joining the cluster whose voters
+    /// are `voters`, as a learner.
+    ///
+    /// A node made with [`new`](Self::new) counts itself as a voter until its
+    /// log says otherwise, so a node joining a running cluster that way runs
+    /// an election timer and asks for votes before the leader has reached
+    /// it. It cannot win, since every member's log is ahead of its empty one,
+    /// but it disrupts the cluster. A node made with `learner` starts with
+    /// `voters` as the voting set and itself as a learner: it never campaigns
+    /// and counts toward no quorum until a configuration entry promotes it.
+    ///
+    /// This is only the starting configuration. As with [`new`](Self::new),
+    /// a configuration recorded in the node's log or snapshot takes
+    /// precedence, so restarting the node with the same configuration is
+    /// right at any point: a learner that crashes before it is promoted
+    /// comes back a learner, and one that was promoted comes back a voter.
+    /// The leader adds it with [`Event::AddLearner`](crate::Event::AddLearner)
+    /// and promotes it with
+    /// [`Event::PromoteLearner`](crate::Event::PromoteLearner).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use raft_io::{RaftConfig, RaftNode};
+    ///
+    /// let cfg = RaftConfig::learner(4, [1, 2, 3]);
+    /// assert!(cfg.is_learner());
+    /// let node = RaftNode::new(cfg);
+    /// assert_eq!(node.members(), &[1, 2, 3]);
+    /// assert_eq!(node.learners(), &[4]);
+    /// ```
+    #[must_use]
+    pub fn learner(id: NodeId, voters: impl IntoIterator<Item = NodeId>) -> Self {
+        Self {
+            learner: true,
+            ..Self::new(id, voters)
         }
     }
 
@@ -212,9 +254,9 @@ impl RaftConfig {
     /// Sets the seed for the node's election-timeout RNG.
     ///
     /// Determinism is the point of the core, so the jitter source is seeded
-    /// rather than drawn from the OS. Equal seeds reproduce equal timeout
-    /// sequences; give peers distinct seeds (the default is the node id) so they
-    /// do not jitter in lockstep.
+    /// rather than drawn from the OS. The same seed and node id reproduce the
+    /// same timeout sequence. The node id is mixed in, so peers may share a
+    /// seed and still draw different timeouts. The default is the node id.
     ///
     /// # Examples
     ///
@@ -306,11 +348,19 @@ impl RaftConfig {
         self.id
     }
 
-    /// Returns this node's peers (every other node in the cluster).
+    /// Returns this node's peers (every other node in the cluster). For a
+    /// [`learner`](Self::learner) configuration, the voters it joins.
     #[inline]
     #[must_use]
     pub fn peers(&self) -> &[NodeId] {
         &self.peers
+    }
+
+    /// Whether the node starts as a learner ([`learner`](Self::learner)).
+    #[inline]
+    #[must_use]
+    pub fn is_learner(&self) -> bool {
+        self.learner
     }
 
     /// Returns the election-timeout bounds as `(min, max)` ticks.
@@ -375,6 +425,14 @@ mod tests {
     fn test_max_batch_is_at_least_one() {
         assert_eq!(RaftConfig::single(1).with_max_batch(0).max_batch(), 1);
         assert_eq!(RaftConfig::single(1).with_max_batch(128).max_batch(), 128);
+    }
+
+    #[test]
+    fn test_learner_keeps_voters_and_filters_self() {
+        let cfg = RaftConfig::learner(4, [1, 2, 3, 4]);
+        assert!(cfg.is_learner());
+        assert_eq!(cfg.peers(), &[1, 2, 3]);
+        assert!(!RaftConfig::new(4, [1, 2, 3]).is_learner());
     }
 
     #[test]

@@ -318,6 +318,7 @@ the caller decides how often to tick.
 |---|---|---|
 | <a id="new-config"></a>`new` | `fn new(id: NodeId, peers: impl IntoIterator<Item = NodeId>) -> RaftConfig` | Node `id` with the given peers (the node filters itself out of `peers`). Defaults: `10..=20` tick election timeout, `3` tick heartbeat, RNG seed = `id`. |
 | `single` | `fn single(id: NodeId) -> RaftConfig` | A one-node cluster: no peers, quorum of one. |
+| <a id="learner-config"></a>`learner` | `fn learner(id: NodeId, voters: impl IntoIterator<Item = NodeId>) -> RaftConfig` | Node `id` joining a running cluster whose voters are `voters`, as a learner. It never campaigns and counts toward no quorum until a configuration entry promotes it. A configuration in its log or snapshot comes first, so restart it with the same configuration. Since 1.4. See [Learners](#learners). |
 
 **Builder methods** (consume and return `self`, so they chain)
 
@@ -327,14 +328,15 @@ the caller decides how often to tick.
 | <a id="with_heartbeat_interval"></a>`with_heartbeat_interval` | `fn with_heartbeat_interval(self, interval: u32) -> Self` | Ticks between leader heartbeats. Keep it well below the election-timeout minimum. Normalised to `>= 1`. |
 | <a id="with_max_batch"></a>`with_max_batch` | `fn with_max_batch(self, max_batch: usize) -> Self` | Maximum entries carried by one `AppendEntries`. Bounds message size and per-RPC work so a far-behind follower is caught up in steady chunks. Normalised to `>= 1`. Default `64`. |
 | <a id="with_snapshot_threshold"></a>`with_snapshot_threshold` | `fn with_snapshot_threshold(self, threshold: usize) -> Self` | How many applied entries may accumulate beyond the last snapshot before the node emits an [`Action::Snapshot`](#action) hint. `0` (the default) disables snapshotting. |
-| <a id="with_seed"></a>`with_seed` | `fn with_seed(self, seed: u64) -> Self` | Seed for the deterministic election-timeout RNG. Give peers distinct seeds (the default is the node id). |
+| <a id="with_seed"></a>`with_seed` | `fn with_seed(self, seed: u64) -> Self` | Seed for the deterministic election-timeout RNG. The node id is mixed in, so peers may share a seed. The default is the node id. |
 | <a id="with_commit_broadcast"></a>`with_commit_broadcast` | `fn with_commit_broadcast(self, on: bool) -> Self` | When the commit index advances, the leader sends each streaming follower that holds newly committed entries an empty `AppendEntries` at its match point, so followers commit without waiting for the next append or heartbeat. Off by default. Since 1.3. |
 | <a id="with_reorder_window"></a>`with_reorder_window` | `fn with_reorder_window(self, ticks: u32) -> Self` | A streaming follower holds an `AppendEntries` that arrives ahead of a gap in its log for up to `ticks` ticks (64 appends at most) and applies it once the gap fills, instead of refusing it and sending the leader back to probing. For transports that reorder. `0` (the default) refuses at once. Since 1.3. |
 
 **Accessors:** `id() -> NodeId`, `peers() -> &[NodeId]`,
 `election_timeout() -> (u32, u32)`, `heartbeat_interval() -> u32`,
 `max_batch() -> usize`, `snapshot_threshold() -> usize`, `seed() -> u64`,
-`commit_broadcast() -> bool`, `reorder_window() -> u32`.
+`commit_broadcast() -> bool`, `reorder_window() -> u32`, `is_learner() -> bool`
+(since 1.4).
 
 ```rust
 use raft_io::RaftConfig;
@@ -616,6 +618,10 @@ commit, election, or read confirmation — until it is promoted. Adding a far-be
 node as a learner therefore never weakens availability while it catches up; once it
 has caught up, promoting it to a voter is safe.
 
+- Start the joining node with [`RaftConfig::learner`](#learner-config)
+  (since 1.4). A node made with `RaftConfig::new` counts itself as a voter
+  until the leader reaches it, so it runs an election timer and asks for
+  votes in the meantime. It cannot win, but it disrupts the cluster.
 - Add one with [`Event::AddLearner`](#event); promote it with
   [`Event::PromoteLearner`](#event); remove it (like any member) with
   [`Event::RemoveServer`](#event).
