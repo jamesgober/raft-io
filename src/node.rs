@@ -300,6 +300,11 @@ struct Progress {
     /// Ticks since the last `InstallSnapshot` was sent, while in
     /// [`ProgressState::Snapshot`].
     snapshot_elapsed: u32,
+    /// Snapshots sent since this follower last acknowledged one. Each resend
+    /// waits twice as long as the one before, so a snapshot that takes longer
+    /// to deliver than the resend interval is not queued behind itself again
+    /// and again.
+    snapshot_sends: u32,
     /// Highest commit index this follower can have learned from what was
     /// sent to it: `min(leader_commit, last index covered)` of the latest
     /// `AppendEntries`. Used by the commit broadcast.
@@ -389,7 +394,10 @@ pub struct RaftNode<L: RaftLog = MemoryLog> {
     /// fires at most once per threshold crossing.
     snapshot_hinted_at: Index,
     /// The target of an in-progress leadership transfer, if any. While set, the
-    /// leader declines new proposals so the transfer can complete.
+    /// leader declines new proposals so the transfer can complete. It stays set
+    /// after `TimeoutNow` goes out, until this node steps down or abandons the
+    /// transfer: a proposal taken in between would put the other voters' logs
+    /// past the target's, and the target would lose its forced election.
     transfer_target: Option<NodeId>,
     /// Ticks since the transfer to [`transfer_target`](Self::transfer_target)
     /// began. A transfer that has not completed within one (maximum) election
@@ -793,6 +801,7 @@ impl<L: RaftLog> RaftNode<L> {
                         state: ProgressState::Probe,
                         acked_read_seq: 0,
                         snapshot_elapsed: 0,
+                        snapshot_sends: 0,
                         commit_sent: 0,
                     })
             })
@@ -1104,10 +1113,12 @@ impl<L: RaftLog> RaftNode<L> {
     }
 
     /// Ticks a sent snapshot may go unanswered before it is sent again: two
-    /// maximum election timeouts, so a large snapshot on a slow link is not
-    /// rebuilt and queued again on every heartbeat.
-    fn snapshot_resend_ticks(&self) -> u32 {
-        self.election_timeout_max.saturating_mul(2).max(1)
+    /// maximum election timeouts after the first send, so a large snapshot on
+    /// a slow link is not rebuilt and queued again on every heartbeat, then
+    /// twice as long after each resend, up to 16 times as long.
+    fn snapshot_resend_ticks(&self, sends: u32) -> u32 {
+        let base = self.election_timeout_max.saturating_mul(2).max(1);
+        base.saturating_mul(1 << sends.saturating_sub(1).min(4))
     }
 
     /// Sends the current snapshot to peer index `i`. Used when the follower needs
@@ -1116,13 +1127,15 @@ impl<L: RaftLog> RaftNode<L> {
     /// passes), so heartbeats do not send it again in the meantime.
     fn send_snapshot(&mut self, i: usize, actions: &mut Vec<Action>) {
         if self.progress[i].state == ProgressState::Snapshot
-            && self.progress[i].snapshot_elapsed < self.snapshot_resend_ticks()
+            && self.progress[i].snapshot_elapsed
+                < self.snapshot_resend_ticks(self.progress[i].snapshot_sends)
         {
             return;
         }
         if let Some(snapshot) = self.log.snapshot() {
             self.progress[i].state = ProgressState::Snapshot;
             self.progress[i].snapshot_elapsed = 0;
+            self.progress[i].snapshot_sends = self.progress[i].snapshot_sends.saturating_add(1);
             actions.push(Action::Send {
                 to: self.progress[i].id,
                 message: Message::InstallSnapshot(InstallSnapshot {
@@ -1938,6 +1951,7 @@ impl<L: RaftLog> RaftNode<L> {
                 self.progress[i].next_index = want_next;
             }
             self.progress[i].state = ProgressState::Replicate;
+            self.progress[i].snapshot_sends = 0;
             self.advance_commit(actions);
             // A leadership transfer waits for the target to catch up; once it
             // matches the log, tell it to campaign immediately.
@@ -2243,7 +2257,10 @@ impl<L: RaftLog> RaftNode<L> {
     }
 
     /// Sends a `TimeoutNow` to `target` if a transfer to it is pending and it has
-    /// caught up to the leader's last log index.
+    /// caught up to the leader's last log index. The transfer stays pending, so
+    /// each reply from the caught-up target sends it again, and a lost one is
+    /// made good at the next heartbeat. A target already campaigning ignores
+    /// the repeats, as they carry the old term.
     fn maybe_send_timeout_now(&mut self, target: NodeId, actions: &mut Vec<Action>) {
         if self.transfer_target != Some(target) {
             return;
@@ -2252,7 +2269,6 @@ impl<L: RaftLog> RaftNode<L> {
             .progress_index(target)
             .is_some_and(|i| self.progress[i].match_index >= self.log.last_index());
         if caught_up {
-            self.transfer_target = None;
             actions.push(Action::Send {
                 to: target,
                 message: Message::TimeoutNow(TimeoutNow {

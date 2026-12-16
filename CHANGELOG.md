@@ -11,6 +11,42 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.4.1] - 2026-12-16
+
+A leadership transfer now holds writes until it ends, as documented, and an
+unanswered snapshot is resent less and less often.
+
+### Fixed
+
+- **A leader took proposals again once it had sent `TimeoutNow`.** The
+  transfer ended at the leader as soon as the signal went out, though
+  `Error::TransferInProgress` says proposals are declined until the hand-off
+  completes. A write appended in that gap put the other voters' logs past the
+  target's, so the target's forced vote failed and the old leader, with the
+  longest log, could win the next election and hand over again. Under steady
+  writes this repeated for seconds. The transfer now stays pending until the
+  leader steps down or abandons it after one election timeout.
+- **A lost `TimeoutNow` ended the transfer anyway.** The target never heard
+  it, so no hand-off happened. With the transfer still pending, the leader
+  sends `TimeoutNow` again on each reply from the caught-up target; a target
+  already campaigning ignores the repeats, which carry the old term.
+- **A snapshot still in transit was sent again every two election timeouts.**
+  A snapshot that takes longer than that to deliver, such as a large one on
+  a slow link, was queued behind itself copy after copy, and the follower's
+  heartbeats waited behind all of them. Each resend now waits twice as long
+  as the one before, up to 16 times the first interval, until the follower
+  acknowledges one.
+
+### Tests
+
+- `tests/regressions.rs`: a leader with `TimeoutNow` in flight declines a
+  proposal, and the target then wins; a dropped `TimeoutNow` is sent again
+  at the next heartbeat and the target wins; a snapshot that never arrives
+  is sent at most 5 times in 640 ticks, against 16 before, and the follower
+  catches up once one arrives. All three fail on 1.4.0.
+
+---
+
 ## [1.4.0] - 2026-12-14
 
 A node can join a running cluster as a learner from its first tick, and
@@ -616,7 +652,10 @@ Initial scaffold and repository bootstrap. No raft-io logic yet &mdash; this rel
 - `.github/workflows/ci.yml` &mdash; Linux/macOS/Windows CI matrix on stable and MSRV, plus loom and audit/deny jobs.
 - `deny.toml`, `clippy.toml`, `rustfmt.toml`, `.gitattributes`, `.gitignore`.
 
-[Unreleased]: https://github.com/jamesgober/raft-io/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/jamesgober/raft-io/compare/v1.4.1...HEAD
+[1.4.1]: https://github.com/jamesgober/raft-io/compare/v1.4.0...v1.4.1
+[1.4.0]: https://github.com/jamesgober/raft-io/compare/v1.3.0...v1.4.0
+[1.3.0]: https://github.com/jamesgober/raft-io/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/jamesgober/raft-io/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/jamesgober/raft-io/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/jamesgober/raft-io/compare/v0.10.1...v1.0.0
