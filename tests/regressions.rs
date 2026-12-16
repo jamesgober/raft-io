@@ -515,6 +515,90 @@ fn transfer_to_an_unreachable_target_is_abandoned() {
     assert_eq!(nodes[&1].commit_index(), nodes[&1].log().last_index());
 }
 
+/// A leader that had sent its transfer target `TimeoutNow` took proposals
+/// again. One appended before the target's vote request arrived put the
+/// other voter's log past the target's, so the target lost the election it
+/// was told to win, and the old leader could win again and hand over again.
+#[test]
+fn proposals_are_declined_until_the_hand_off_completes() {
+    let mut nodes = three(4);
+    let mut applies = Vec::new();
+    while !nodes[&1].is_leader() {
+        step_pump(&mut nodes, 1, Event::Tick, &[], &mut applies);
+    }
+    step_pump(
+        &mut nodes,
+        1,
+        Event::Propose(b"x".to_vec()),
+        &[],
+        &mut applies,
+    );
+    // Node 2 is caught up, so the transfer sends `TimeoutNow` at once. Hold it.
+    let actions = nodes
+        .get_mut(&1)
+        .unwrap()
+        .step(Event::TransferLeadership(2))
+        .unwrap();
+    let held = sends(actions);
+    assert!(
+        held.iter()
+            .any(|(to, m)| *to == 2 && matches!(m, Message::TimeoutNow(_)))
+    );
+
+    // The leader still declines writes while the signal is in flight.
+    let err = nodes
+        .get_mut(&1)
+        .unwrap()
+        .step(Event::Propose(b"late".to_vec()))
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::TransferInProgress { target: 2 }),
+        "{err:?}"
+    );
+
+    // No voter's log is past the target's, so it wins.
+    pump(&mut nodes, held, &[], &mut applies);
+    assert!(nodes[&2].is_leader());
+    assert!(!nodes[&1].is_leader());
+}
+
+/// A lost `TimeoutNow` ended the transfer at the leader, so the target never
+/// heard it and the hand-off never happened. The leader now sends it again on
+/// the target's next reply.
+#[test]
+fn a_lost_timeout_now_is_sent_again() {
+    let mut nodes = three(5);
+    let mut applies = Vec::new();
+    while !nodes[&1].is_leader() {
+        step_pump(&mut nodes, 1, Event::Tick, &[], &mut applies);
+    }
+    step_pump(
+        &mut nodes,
+        1,
+        Event::Propose(b"x".to_vec()),
+        &[],
+        &mut applies,
+    );
+    // Drop everything the transfer sends, `TimeoutNow` included.
+    let actions = nodes
+        .get_mut(&1)
+        .unwrap()
+        .step(Event::TransferLeadership(2))
+        .unwrap();
+    assert!(
+        sends(actions)
+            .iter()
+            .any(|(to, m)| *to == 2 && matches!(m, Message::TimeoutNow(_)))
+    );
+    // The next heartbeat's reply brings it again, well within the transfer's
+    // election timeout.
+    for _ in 0..4 {
+        step_pump(&mut nodes, 1, Event::Tick, &[], &mut applies);
+    }
+    assert!(nodes[&2].is_leader());
+    assert!(!nodes[&1].is_leader());
+}
+
 /// Once an abandoned transfer's target has been removed, a new transfer to it
 /// is a no-op and writes keep flowing.
 #[test]
@@ -641,6 +725,67 @@ fn sent_snapshot_is_not_resent_on_every_heartbeat() {
     // up.
     for _ in 0..60 {
         net.round();
+    }
+    assert_eq!(
+        net.nodes[&3].log().last_index(),
+        net.nodes[&1].log().last_index()
+    );
+}
+
+/// A snapshot still on its way when the resend interval passed was sent again
+/// every interval, each copy queued behind the last on a slow link. Resends
+/// now back off, doubling each time.
+#[test]
+fn unanswered_snapshot_resends_back_off() {
+    let mut net = Net::new(&[1, 2, 3], &[], 0x34);
+    net.elect(1);
+    let _ = net.group.insert(3, 1);
+    for i in 0..20u8 {
+        net.step(1, Event::Propose(vec![i])).unwrap();
+        net.deliver_all();
+    }
+    for _ in 0..3 {
+        net.round();
+    }
+    let at = net.nodes[&1].commit_index();
+    net.step(
+        1,
+        Event::Snapshot {
+            index: at,
+            data: b"state".to_vec(),
+        },
+    )
+    .unwrap();
+    // Node 3 comes back, but nothing sent to it arrives: every snapshot is
+    // still in transit.
+    let _ = net.group.insert(3, 0);
+    net.snapshot_sends = 0;
+    for _ in 0..640 {
+        for id in [1, 2, 3] {
+            net.step(id, Event::Tick).unwrap();
+        }
+        for _ in 0..10 {
+            let batch = std::mem::take(&mut net.inflight);
+            for (_, to, m) in batch {
+                if !(to == 3 && matches!(m, Message::InstallSnapshot(_))) {
+                    net.step(to, Event::Message(m)).unwrap();
+                }
+            }
+        }
+    }
+    // Resend intervals of 40, 80, 160 and 320 ticks: the first send and four
+    // resends at most in 640 ticks, against sixteen at a fixed interval.
+    assert!(
+        (2..=5).contains(&net.snapshot_sends),
+        "{} snapshots sent",
+        net.snapshot_sends
+    );
+    // Once the snapshot arrives, node 3 catches up.
+    for _ in 0..700 {
+        net.round();
+        if net.nodes[&3].log().last_index() == net.nodes[&1].log().last_index() {
+            break;
+        }
     }
     assert_eq!(
         net.nodes[&3].log().last_index(),
