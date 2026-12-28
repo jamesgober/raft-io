@@ -28,6 +28,14 @@
 //! snapshot. If compaction fails for any reason short of the rename, the
 //! snapshot is appended to the live file instead, as before 1.2.0.
 //!
+//! Some file systems (NTFS among them) replace a file by a rename in two
+//! steps: the old file is removed, then the new one takes its name. A power
+//! cut between them leaves the live file missing and the compacted one whole
+//! under `<path>.compact`. [`open`](WalLog::open) puts it in place, after
+//! checking it is a whole compacted log on a copy, and refuses to open
+//! otherwise; it never starts an empty log beside it. On Unix the rename is
+//! made durable with a directory sync before `apply_snapshot` returns.
+//!
 //! [`RaftLog`]: crate::RaftLog
 
 use std::path::{Path, PathBuf};
@@ -84,6 +92,106 @@ fn compact_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// The path of the copy a compacted file is checked on, so the check never
+/// changes the file itself.
+fn check_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".compact.check");
+    PathBuf::from(name)
+}
+
+/// Whether `path` names a file: `Ok(false)` only when it is not there.
+fn present(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Renames `from` over `to`. Tests can make it fail after removing `to`, as
+/// a file system that replaces a file in two steps can.
+fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if tests::CUT_RENAMES.with(|cut| {
+        let left = cut.get();
+        cut.set(left.saturating_sub(1));
+        left > 0
+    }) {
+        let _ = std::fs::remove_file(to);
+        return Err(std::io::Error::other(
+            "rename cut after removing the target",
+        ));
+    }
+    std::fs::rename(from, to)
+}
+
+/// Removes `path` if it is there.
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Makes the names in the directory holding `path` durable: a file created or
+/// renamed there survives a power cut once this returns. On Unix; elsewhere a
+/// directory cannot be synced and this does nothing.
+fn sync_parent(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let dir = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        std::fs::File::open(dir)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// Checks that the file at `scratch` is a whole compacted log: it opens as a
+/// log with nothing cut from its end, every record decodes, the first is a
+/// snapshot and the last a hard state, as [`WalLog::write_compacted`] writes
+/// them. The check runs on a copy at `check`, removed afterwards, because
+/// opening a log can cut a damaged end, and a file that fails the check is
+/// kept as it is.
+fn check_compacted(scratch: &Path, check: &Path) -> Result<()> {
+    let _copied =
+        std::fs::copy(scratch, check).map_err(|e| Error::storage("check compacted log", e))?;
+    let checked = (|| {
+        let wal = Wal::open(check).map_err(|e| Error::storage("check compacted log", e))?;
+        if wal.truncated_on_open() != 0 {
+            return Err(Error::storage("check compacted log", "its end is cut off"));
+        }
+        let iter = wal
+            .iter()
+            .map_err(|e| Error::storage("check compacted log", e))?;
+        let mut first = None;
+        let mut last = None;
+        for record in iter {
+            let record = record.map_err(|e| Error::storage("check compacted log", e))?;
+            let decoded = decode(record.data())?;
+            let snapshot = matches!(decoded, Decoded::Snapshot(_));
+            let hard_state = matches!(decoded, Decoded::HardState(_));
+            let _ = first.get_or_insert(snapshot);
+            last = Some(hard_state);
+        }
+        if first != Some(true) || last != Some(true) {
+            return Err(Error::storage(
+                "check compacted log",
+                "it does not hold a snapshot, the entries above it and the hard state",
+            ));
+        }
+        Ok(())
+    })();
+    remove_if_present(check).map_err(|e| Error::storage("check compacted log", e))?;
+    checked
+}
+
 impl WalLog {
     /// Opens the durable log at `path`, replaying any existing records to recover
     /// the log entries and hard state.
@@ -92,20 +200,52 @@ impl WalLog {
     /// state is the logical result of every mutation that was appended before the
     /// process stopped.
     ///
+    /// When the file is missing and a compacted file is left under
+    /// `<path>.compact` (a power cut during a compaction, on a file system that
+    /// replaces a file in two steps), that file is checked and put in place.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Storage`] if the WAL cannot be opened or a record fails
-    /// to decode (for example, a checksum mismatch reported by `wal-db`).
+    /// to decode (for example, a checksum mismatch reported by `wal-db`), and
+    /// when the file is missing beside a `<path>.compact` that is not a whole
+    /// compacted log. That file is then kept as it is: opening would start the
+    /// node with an empty log, forgetting its vote and its entries.
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        // A scratch file from a compaction interrupted before its rename: the
-        // live file is complete without it.
         let scratch = compact_path(&path);
-        if scratch.exists() {
+        let check = check_path(&path);
+        remove_if_present(&check).map_err(|e| Error::storage("remove compaction check", e))?;
+        let live = present(&path).map_err(|e| Error::storage("open durable log", e))?;
+        let compacted = present(&scratch).map_err(|e| Error::storage("open durable log", e))?;
+        if live && compacted {
+            // A scratch file from a compaction interrupted before its rename:
+            // the live file is complete without it.
             std::fs::remove_file(&scratch)
                 .map_err(|e| Error::storage("remove interrupted compaction", e))?;
+        } else if compacted {
+            // The rename removed the live file and stopped before the compacted
+            // one took its name. That file was synced before the rename.
+            check_compacted(&scratch, &check).map_err(|e| {
+                Error::storage(
+                    "open durable log",
+                    format!(
+                        "the log file is missing and {} is not a whole compacted log, so it \
+                         is kept as it is ({e})",
+                        scratch.display()
+                    ),
+                )
+            })?;
+            std::fs::rename(&scratch, &path)
+                .and_then(|()| sync_parent(&path))
+                .map_err(|e| Error::storage("finish interrupted compaction", e))?;
         }
         let wal = Wal::open(&path).map_err(|e| Error::storage("open durable log", e))?;
+        if !live && !compacted {
+            // A new log: its name must survive a power cut before anything
+            // is acknowledged from it.
+            sync_parent(&path).map_err(|e| Error::storage("sync new durable log", e))?;
+        }
         let mut index = MemoryLog::new();
         let iter = wal
             .iter()
@@ -176,10 +316,13 @@ impl WalLog {
     }
 
     /// Replaces the live file with a compacted one. Returns `Ok(false)` when
-    /// the compaction could not be prepared (the live file is untouched and
-    /// the caller falls back to appending), `Ok(true)` once the compacted file
-    /// is live, and an error only if the rename succeeded but the file could
-    /// not be reopened.
+    /// the compaction could not be prepared or the rename failed with the live
+    /// file still there (the live file is untouched and the caller falls back
+    /// to appending), `Ok(true)` once the compacted file is live and its name
+    /// durable, and an error when the compacted file is live but could not be
+    /// reopened or its name synced, or when a failed rename left neither file
+    /// under the live name. The log is closed then and never reopened empty;
+    /// the compacted file is kept for the next [`open`](WalLog::open).
     fn compact(&mut self, snapshot: &Snapshot) -> Result<bool> {
         let scratch = match self.write_compacted(snapshot) {
             Ok(path) => path,
@@ -191,14 +334,27 @@ impl WalLog {
         // Both handles must be closed for the rename to succeed on Windows.
         let live = self.wal.take();
         drop(live);
-        if std::fs::rename(&scratch, &self.path).is_err() {
-            let _ = std::fs::remove_file(&scratch);
-            let wal = Wal::open(&self.path).map_err(|e| Error::storage("reopen durable log", e))?;
-            self.wal = Some(wal);
-            return Ok(false);
+        if let Err(err) = rename_over(&scratch, &self.path) {
+            match present(&self.path) {
+                Ok(true) => {
+                    let _ = std::fs::remove_file(&scratch);
+                    let wal = Wal::open(&self.path)
+                        .map_err(|e| Error::storage("reopen durable log", e))?;
+                    self.wal = Some(wal);
+                    return Ok(false);
+                }
+                // The rename removed the live file and failed after: the
+                // compacted file is whole, so one more try to put it in place.
+                Ok(false) if rename_over(&scratch, &self.path).is_ok() => {}
+                // Never `Wal::open` here, which would create an empty log.
+                _ => return Err(Error::storage("replace durable log", err)),
+            }
         }
         let wal = Wal::open(&self.path).map_err(|e| Error::storage("reopen durable log", e))?;
         self.wal = Some(wal);
+        // Entries acknowledged from here on are in the compacted file: its
+        // name must not be lost to a power cut.
+        sync_parent(&self.path).map_err(|e| Error::storage("sync compacted log", e))?;
         Ok(true)
     }
 }
@@ -472,6 +628,12 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    thread_local! {
+        /// How many of this thread's next renames over a file fail after
+        /// removing the target.
+        pub(super) static CUT_RENAMES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
 
     fn entry(term: Term, index: Index, cmd: &[u8]) -> LogEntry {
         LogEntry::new(term, index, cmd.to_vec())
@@ -787,5 +949,128 @@ mod tests {
         let recovered = WalLog::open(&path).unwrap();
         assert_eq!(recovered.last_index(), 1);
         assert!(!compact_path(&path).exists());
+    }
+
+    /// A log with entries, a vote and a snapshot, compacted, then left as a
+    /// power cut inside the rename leaves it on NTFS: the live file gone and
+    /// the compacted file whole under `<path>.compact`.
+    fn compacted_then_name_lost(path: &Path) {
+        {
+            let mut log = WalLog::open(path).unwrap();
+            log.append(&[entry(1, 1, b"a"), entry(1, 2, b"b"), entry(2, 3, b"c")])
+                .unwrap();
+            log.set_hard_state(HardState {
+                term: 2,
+                voted_for: Some(3),
+            })
+            .unwrap();
+            log.apply_snapshot(&Snapshot::new(1, 1, b"s".to_vec()))
+                .unwrap();
+            log.sync().unwrap();
+        }
+        std::fs::rename(path, compact_path(path)).unwrap();
+    }
+
+    fn assert_recovered(log: &WalLog) {
+        assert_eq!(log.snapshot_index(), 1);
+        assert_eq!(log.last_index(), 3);
+        assert_eq!(log.entry(3).unwrap().command, b"c");
+        assert_eq!(
+            log.hard_state(),
+            HardState {
+                term: 2,
+                voted_for: Some(3)
+            }
+        );
+    }
+
+    #[test]
+    fn test_a_compacted_file_left_without_the_live_name_is_put_in_place() {
+        let (_dir, path) = temp_path();
+        compacted_then_name_lost(&path);
+        let recovered = WalLog::open(&path).unwrap();
+        assert_recovered(&recovered);
+        assert!(path.exists());
+        assert!(!compact_path(&path).exists());
+        assert!(!check_path(&path).exists());
+        drop(recovered);
+        assert_recovered(&WalLog::open(&path).unwrap());
+    }
+
+    #[test]
+    fn test_a_cut_off_compacted_file_without_the_live_name_is_refused_and_kept() {
+        let (_dir, path) = temp_path();
+        compacted_then_name_lost(&path);
+        let scratch = compact_path(&path);
+        let whole = std::fs::read(&scratch).unwrap();
+        // Cut inside the last record, and at the last record's start.
+        for keep in [whole.len() - 3, whole.len() - 30] {
+            std::fs::write(&scratch, &whole[..keep]).unwrap();
+            assert!(WalLog::open(&path).is_err());
+            assert_eq!(std::fs::read(&scratch).unwrap(), &whole[..keep]);
+            assert!(!path.exists());
+            assert!(!check_path(&path).exists());
+        }
+        // Not a log at all.
+        std::fs::write(&scratch, b"partial garbage").unwrap();
+        assert!(WalLog::open(&path).is_err());
+        assert_eq!(std::fs::read(&scratch).unwrap(), b"partial garbage");
+        assert!(!path.exists());
+        // Whole again: it opens.
+        std::fs::write(&scratch, &whole).unwrap();
+        assert_recovered(&WalLog::open(&path).unwrap());
+    }
+
+    #[test]
+    fn test_a_rename_that_fails_after_removing_the_live_file_is_tried_again() {
+        let (_dir, path) = temp_path();
+        {
+            let mut log = WalLog::open(&path).unwrap();
+            log.append(&[entry(1, 1, b"a"), entry(1, 2, b"b"), entry(2, 3, b"c")])
+                .unwrap();
+            log.set_hard_state(HardState {
+                term: 2,
+                voted_for: Some(3),
+            })
+            .unwrap();
+            CUT_RENAMES.with(|cut| cut.set(1));
+            log.apply_snapshot(&Snapshot::new(1, 1, b"s".to_vec()))
+                .unwrap();
+            assert_eq!(CUT_RENAMES.with(std::cell::Cell::get), 0);
+            log.append(&[entry(2, 4, b"d")]).unwrap();
+            log.sync().unwrap();
+        }
+        assert!(!compact_path(&path).exists());
+        let recovered = WalLog::open(&path).unwrap();
+        assert_eq!(recovered.last_index(), 4);
+        assert_eq!(recovered.hard_state().voted_for, Some(3));
+    }
+
+    #[test]
+    fn test_a_rename_that_keeps_failing_leaves_the_log_closed_not_empty() {
+        let (_dir, path) = temp_path();
+        {
+            let mut log = WalLog::open(&path).unwrap();
+            log.append(&[entry(1, 1, b"a"), entry(1, 2, b"b"), entry(2, 3, b"c")])
+                .unwrap();
+            log.set_hard_state(HardState {
+                term: 2,
+                voted_for: Some(3),
+            })
+            .unwrap();
+            CUT_RENAMES.with(|cut| cut.set(2));
+            assert!(
+                log.apply_snapshot(&Snapshot::new(1, 1, b"s".to_vec()))
+                    .is_err()
+            );
+            CUT_RENAMES.with(|cut| cut.set(0));
+            // Closed: no write lands, and no empty log was made.
+            assert!(log.append(&[entry(2, 4, b"d")]).is_err());
+            assert!(log.sync().is_err());
+            assert!(!path.exists());
+            assert!(compact_path(&path).exists());
+        }
+        let recovered = WalLog::open(&path).unwrap();
+        assert_recovered(&recovered);
     }
 }

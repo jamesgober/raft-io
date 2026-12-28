@@ -11,6 +11,52 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.4.2] - 2026-12-27
+
+A power cut during a `WalLog` compaction can no longer leave a node with an
+empty log.
+
+### Fixed
+
+- **On Windows, a power cut during a compaction could leave the node with an
+  empty log.** NTFS replaces a file by a rename in two steps: the old file is
+  removed, then the new one takes its name. A power cut between them left the
+  log file missing and the compacted log whole under `<path>.compact`. The
+  next `WalLog::open` removed `<path>.compact` as an interrupted compaction
+  and created an empty log, so the node came back at term 0 with no vote and
+  no entries: it could vote twice in a term and lose entries the cluster
+  counted as stored. `open` now checks `<path>.compact` on a copy (a whole log
+  holding a snapshot, the entries above it and the hard state) and puts it in
+  place. If the check fails, `open` returns `Error::Storage` and keeps the
+  file as it is. Every version with compaction, 1.2.0 to 1.4.1, is affected.
+  ext4 and XFS rename in one step.
+
+  If it happened: do not start the node on an earlier version. Rename
+  `<path>.compact` to `<path>` first, or start it on 1.4.2, which does that.
+  A node an earlier version already started after the cut has lost the copy
+  and holds an empty log: remove it from the cluster's configuration and add
+  it back as a new member, as for a node that lost its disk.
+- **A failed rename at a compaction could leave an empty log.** When the
+  rename failed after removing the log file, the compacted file was removed
+  and the log reopened, which created it empty. The rename is now tried once
+  more; if it fails again the log stays closed with an error, and the
+  compacted file is kept for the next `open`.
+- **The name of a compacted log, and of a new log, is made durable on Unix.**
+  Entries acknowledged after a compaction are in the compacted file, and a
+  power cut could lose the rename before the next directory flush. The
+  directory is now synced after the rename, before `apply_snapshot` returns,
+  and after a new log file is created, before `open` returns. On Windows a
+  directory cannot be synced.
+- The `wal-db` requirement is now 1.1.1, for `Wal::truncated_on_open` and the
+  directory flush at a log's first sync.
+
+### Tests
+
+- `WalLog`: a compacted file left without the log file is put in place, with
+  its term, vote and entries; a cut-off one, or one that is not a log, is
+  refused and kept; a rename that fails after removing the log file is tried
+  again; one that keeps failing leaves the log closed, never empty.
+
 ## [1.4.1] - 2026-12-16
 
 A leadership transfer now holds writes until it ends, as documented, and an
@@ -652,7 +698,8 @@ Initial scaffold and repository bootstrap. No raft-io logic yet &mdash; this rel
 - `.github/workflows/ci.yml` &mdash; Linux/macOS/Windows CI matrix on stable and MSRV, plus loom and audit/deny jobs.
 - `deny.toml`, `clippy.toml`, `rustfmt.toml`, `.gitattributes`, `.gitignore`.
 
-[Unreleased]: https://github.com/jamesgober/raft-io/compare/v1.4.1...HEAD
+[Unreleased]: https://github.com/jamesgober/raft-io/compare/v1.4.2...HEAD
+[1.4.2]: https://github.com/jamesgober/raft-io/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/jamesgober/raft-io/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/jamesgober/raft-io/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/jamesgober/raft-io/compare/v1.2.0...v1.3.0
